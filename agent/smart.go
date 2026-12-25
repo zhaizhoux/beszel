@@ -389,9 +389,9 @@ func (sm *SmartManager) collectTarget(target smartTarget) (smartResult, error) {
 			slog.Debug("smartctl attempt failed", "device", attempt.path, "type", attempt.dtype, "err", runErr)
 			continue
 		}
-		data, protocol, parseErr := sm.parseSmartctl(output, attempt.dtype)
+		data, protocol, wwn, parseErr := sm.parseSmartctlResult(output, attempt.dtype)
 		if parseErr == nil {
-			return smartResult{key: data.SerialNumber, data: data, attempt: i, ata: protocol == "ata"}, nil
+			return smartResult{key: smartDeviceKey(data.SerialNumber, wwn, target), data: data, attempt: i, ata: protocol == "ata"}, nil
 		}
 		// Don't wake a sleeping disk that was collected before: reuse its last data.
 		if isStandby(output, exitCode) {
@@ -408,7 +408,7 @@ func (sm *SmartManager) collectTarget(target smartTarget) (smartResult, error) {
 				}
 				sm.woken[target.key] = struct{}{}
 				slog.Info("smartctl waking device in standby for first collection", "device", attempt.path)
-				result, wakeErr := sm.wakeTarget(attempt, i, ata)
+				result, wakeErr := sm.wakeTarget(target, attempt, i, ata)
 				if wakeErr == nil {
 					return result, nil
 				}
@@ -433,21 +433,38 @@ func (sm *SmartManager) collectTarget(target smartTarget) (smartResult, error) {
 	return smartResult{}, err
 }
 
+// smartDeviceKey returns the map key used to identify and deduplicate a SMART
+// device. Real serial numbers are used directly so multipath aliases collapse
+// to one entry; placeholder serials fall back to the drive's WWN/LU ID or
+// target identifier so distinct physical drives are not dropped (#3121).
+func smartDeviceKey(serial, wwn string, target smartTarget) string {
+	if !isPlaceholderSerial(serial) {
+		return serial
+	}
+	if wwn != "" {
+		return wwn
+	}
+	if target.dtype != "" {
+		return serial + ":" + target.name + ":" + target.dtype
+	}
+	return serial + ":" + target.name
+}
+
 // wakeTarget queries an attempt without -n standby, spinning up the disk.
 // A failure is returned as a real error rather than errStandby, which also
 // surfaces the permission problem that smartctl otherwise reports as SLEEP.
-func (sm *SmartManager) wakeTarget(attempt smartAttempt, i int, ata bool) (smartResult, error) {
+func (sm *SmartManager) wakeTarget(target smartTarget, attempt smartAttempt, i int, ata bool) (smartResult, error) {
 	args := smartctlArgs(attempt, ata, false)
 	output, exitCode, err := sm.runSmartctl(15*time.Second, args...)
 	if err != nil {
 		return smartResult{}, err
 	}
-	data, protocol, err := sm.parseSmartctl(output, attempt.dtype)
+	data, protocol, wwn, err := sm.parseSmartctlResult(output, attempt.dtype)
 	if err != nil {
 		slog.Debug("smartctl wake attempt failed", "device", attempt.path, "type", attempt.dtype, "args", args, "exit", exitCode, "err", err)
 		return smartResult{}, fmt.Errorf("%w (exit status %d)", err, exitCode)
 	}
-	return smartResult{key: data.SerialNumber, data: data, attempt: i, ata: protocol == "ata"}, nil
+	return smartResult{key: smartDeviceKey(data.SerialNumber, wwn, target), data: data, attempt: i, ata: protocol == "ata"}, nil
 }
 
 // smartctlArgs returns the smartctl arguments for one attempt. standby adds

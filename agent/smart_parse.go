@@ -26,17 +26,23 @@ var errNoHealthData = errors.New("no SMART health data in smartctl output")
 // its protocol is rejected, so the next smartctl attempt can run instead of a
 // record of zeros being stored (#2295, #1504).
 func (sm *SmartManager) parseSmartctl(output []byte, dtype string) (*smart.SmartData, string, error) {
+	data, protocol, _, err := sm.parseSmartctlResult(output, dtype)
+	return data, protocol, err
+}
+
+func (sm *SmartManager) parseSmartctlResult(output []byte, dtype string) (*smart.SmartData, string, string, error) {
 	data, err := decodeSmartctlOutput(output)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 
+	wwn := smartctlWWN(data)
 	protocol := smartProtocol(data)
 	switch protocol {
 	case "nvme":
 		log := data.NVMeSmartHealthInformationLog
 		if log == nil {
-			return nil, protocol, errNoHealthData
+			return nil, protocol, wwn, errNoHealthData
 		}
 		smartData := newSmartData(data, dtype, data.ModelName, data.FirmwareVersion, log.Temperature)
 		if smartData.Capacity == 0 {
@@ -46,15 +52,15 @@ func (sm *SmartManager) parseSmartctl(output []byte, dtype string) (*smart.Smart
 			smartData.Capacity = sm.lookupDarwinNvmeCapacity(data.SerialNumber)
 		}
 		smartData.Attributes = nvmeAttributes(log, smartData.Temperature)
-		return smartData, protocol, nil
+		return smartData, protocol, wwn, nil
 
 	case "scsi":
 		if data.SmartStatus.Passed == nil && data.ScsiErrorCounterLog == nil && data.Temperature.Current == 0 {
-			return nil, protocol, errNoHealthData
+			return nil, protocol, wwn, errNoHealthData
 		}
 		smartData := newSmartData(data, dtype, data.ScsiModelName, data.ScsiRevision, data.Temperature.Current)
 		smartData.Attributes = scsiAttributes(data)
-		return smartData, protocol, nil
+		return smartData, protocol, wwn, nil
 
 	default: // ata
 		var table []smart.AtaSmartAttribute
@@ -62,7 +68,7 @@ func (sm *SmartManager) parseSmartctl(output []byte, dtype string) (*smart.Smart
 			table = data.AtaSmartAttributes.Table
 		}
 		if len(table) == 0 && data.SmartStatus.Passed == nil && data.Temperature.Current == 0 && !hasJSONValue(data.AtaDeviceStatistics) {
-			return nil, protocol, errNoHealthData
+			return nil, protocol, wwn, errNoHealthData
 		}
 		smartData := newSmartData(data, dtype, data.ModelName, data.FirmwareVersion, data.Temperature.Current)
 		if smartData.Temperature == 0 {
@@ -72,8 +78,53 @@ func (sm *SmartManager) parseSmartctl(output []byte, dtype string) (*smart.Smart
 			}
 		}
 		smartData.Attributes = ataAttributes(table)
-		return smartData, protocol, nil
+		return smartData, protocol, wwn, nil
 	}
+}
+
+// smartctlWWN returns a canonical WWN key when smartctl reports a non-zero ATA
+// WWN or a non-placeholder SCSI logical unit identifier.
+func smartctlWWN(data *smart.SmartctlOutput) string {
+	if data.WWN != nil && (data.WWN.OUI != 0 || data.WWN.ID != 0) {
+		return fmt.Sprintf("wwn:%x-%06x-%09x", data.WWN.NAA, data.WWN.OUI, data.WWN.ID)
+	}
+	if lu := strings.TrimSpace(data.LogicalUnitID); lu != "" && !isPlaceholderSerial(lu) {
+		return "wwn:" + strings.ToLower(lu)
+	}
+	return ""
+}
+
+// isPlaceholderSerial reports whether a drive serial number is a generic
+// placeholder (such as all zeros or "N/A") rather than a unique hardware serial.
+func isPlaceholderSerial(serial string) bool {
+	s := strings.TrimSpace(serial)
+	if s == "" {
+		return true
+	}
+	lower := strings.ToLower(s)
+	switch lower {
+	case "n/a", "na", "none", "null", "unknown", "default", "invalid", "not available", "to be filled by o.e.m.":
+		return true
+	}
+	lower = strings.TrimPrefix(lower, "0x")
+	allZero := true
+	allF := true
+	n := 0
+	for _, r := range lower {
+		switch r {
+		case '-', '_', ' ', ':', '.':
+			continue
+		case '0':
+			allF = false
+			n++
+		case 'f':
+			allZero = false
+			n++
+		default:
+			return false
+		}
+	}
+	return n == 0 || allZero || (allF && n >= 4)
 }
 
 // smartProtocol returns "nvme", "scsi" or "ata" for a smartctl response.

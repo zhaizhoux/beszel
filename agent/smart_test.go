@@ -979,6 +979,109 @@ func TestRefreshDuplicateSerial(t *testing.T) {
 	}
 }
 
+// Drives that report a placeholder serial such as all zeros must not be dropped
+// as duplicates of one another (#3121).
+func TestRefreshPlaceholderSerialKeepsDistinctDrives(t *testing.T) {
+	sat := string(readSmartFixture(t, "sat.json"))
+	makeDrive := func(dev string) string {
+		out := strings.ReplaceAll(sat, `"Z4K2A01FS"`, `"00000000"`)
+		return strings.ReplaceAll(out, `"/dev/sda"`, `"`+dev+`"`)
+	}
+	fake := &fakeSmartctl{
+		scan: scanOf("/dev/sdb:sat", "/dev/sdd:sat", "/dev/sde:sat"),
+		responses: map[string]fakeResponse{
+			"sat /dev/sdb": {output: makeDrive("/dev/sdb")},
+			"sat /dev/sdd": {output: makeDrive("/dev/sdd")},
+			"sat /dev/sde": {output: makeDrive("/dev/sde")},
+		},
+	}
+	sm := newFakeSmartManager(t, fake)
+
+	complete, err := sm.Refresh(false)
+	require.NoError(t, err)
+	assert.True(t, complete)
+
+	got := sm.GetCurrentData()
+	require.Len(t, got, 3)
+	disks := make([]string, 0, len(got))
+	for _, d := range got {
+		assert.Equal(t, "00000000", d.SerialNumber)
+		disks = append(disks, d.DiskName)
+	}
+	assert.ElementsMatch(t, []string{"/dev/sdb", "/dev/sdd", "/dev/sde"}, disks)
+}
+
+// Placeholder-serial drives with distinct WWNs use their WWN as the key, and
+// two paths to the same WWN still deduplicate (#3121).
+func TestRefreshPlaceholderSerialUsesWWN(t *testing.T) {
+	sat := string(readSmartFixture(t, "sat.json"))
+	makeDrive := func(dev string, wwnID int) string {
+		out := strings.ReplaceAll(sat, `"Z4K2A01FS"`, `"00000000"`)
+		out = strings.ReplaceAll(out, `"/dev/sda"`, `"`+dev+`"`)
+		return strings.Replace(out, `"serial_number": "00000000",`,
+			fmt.Sprintf(`"serial_number": "00000000", "wwn": {"naa": 5, "oui": 3152, "id": %d},`, wwnID), 1)
+	}
+	fake := &fakeSmartctl{
+		scan: scanOf("/dev/sdb:sat", "/dev/sdd:sat", "/dev/sde:sat"),
+		responses: map[string]fakeResponse{
+			"sat /dev/sdb": {output: makeDrive("/dev/sdb", 111)},
+			"sat /dev/sdd": {output: makeDrive("/dev/sdd", 222)},
+			// Same WWN as /dev/sdb (multipath alias) -> should deduplicate.
+			"sat /dev/sde": {output: makeDrive("/dev/sde", 111)},
+		},
+	}
+	sm := newFakeSmartManager(t, fake)
+
+	complete, err := sm.Refresh(false)
+	require.NoError(t, err)
+	assert.True(t, complete)
+
+	got := sm.GetCurrentData()
+	require.Len(t, got, 2)
+	disks := make([]string, 0, len(got))
+	for key, d := range got {
+		assert.True(t, strings.HasPrefix(key, "wwn:"), "expected WWN key, got %q", key)
+		disks = append(disks, d.DiskName)
+	}
+	assert.ElementsMatch(t, []string{"/dev/sdb", "/dev/sdd"}, disks)
+}
+
+// Distinct RAID members behind one controller path that share a placeholder
+// serial still get distinct keys via target dtype (#3121).
+func TestRefreshPlaceholderSerialRaidMembers(t *testing.T) {
+	t.Setenv("SMART_DEVICES_SEPARATOR", ";")
+	t.Setenv("SMART_DEVICES", "/dev/sda:megaraid,0;/dev/sda:megaraid,1")
+	sat := strings.ReplaceAll(string(readSmartFixture(t, "sat.json")), `"Z4K2A01FS"`, `"FFFFFFFF"`)
+	fake := &fakeSmartctl{
+		scan: scanOf(),
+		responses: map[string]fakeResponse{
+			"megaraid,0 /dev/sda": {output: sat},
+			"megaraid,1 /dev/sda": {output: sat},
+		},
+	}
+	sm := newFakeSmartManager(t, fake)
+
+	complete, err := sm.Refresh(false)
+	require.NoError(t, err)
+	assert.True(t, complete)
+	assert.Len(t, sm.GetCurrentData(), 2)
+}
+
+func TestIsPlaceholderSerial(t *testing.T) {
+	for _, serial := range []string{
+		"", "   ", "0", "00000000", "0000-0000", "0000_0000_0000_0000",
+		"0x00000000", "FFFFFFFF", "ffff-ffff", "N/A", "none", "Unknown", "default",
+	} {
+		assert.True(t, isPlaceholderSerial(serial), "expected %q to be treated as placeholder", serial)
+	}
+	for _, serial := range []string{
+		"WW67QSAZ", "9C40918040082", "2024031600129", "0ba0147940253c15",
+		"00001234", "FFF", "Z4K2A01FS", "9YHSDH9B",
+	} {
+		assert.False(t, isPlaceholderSerial(serial), "expected %q to be treated as real serial", serial)
+	}
+}
+
 func TestRefreshScanFailureKeepsPreviousScan(t *testing.T) {
 	for _, test := range []struct {
 		name, output string

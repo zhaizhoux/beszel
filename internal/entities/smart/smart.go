@@ -21,6 +21,8 @@ type SmartctlOutput struct {
 	Device          DeviceInfo   `json:"device"`
 	ModelName       string       `json:"model_name"`
 	SerialNumber    string       `json:"serial_number"`
+	WWN             *WWN         `json:"wwn"`
+	LogicalUnitID   string       `json:"logical_unit_id"`
 	FirmwareVersion string       `json:"firmware_version"`
 	UserCapacity    UserCapacity `json:"user_capacity"`
 	SmartStatus     struct {
@@ -47,6 +49,12 @@ type SmartctlOutput struct {
 	ScsiStartStopCycleCounter ScsiStartStopCycleCounter `json:"scsi_start_stop_cycle_counter"`
 	ScsiGrownDefectList       uint64                    `json:"scsi_grown_defect_list"`
 	ScsiErrorCounterLog       *ScsiErrorCounterLog      `json:"scsi_error_counter_log"`
+}
+
+type WWN struct {
+	NAA uint64 `json:"naa"`
+	OUI uint64 `json:"oui"`
+	ID  uint64 `json:"id"`
 }
 
 type DeviceInfo struct {
